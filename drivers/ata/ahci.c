@@ -1581,6 +1581,22 @@ static const struct pci_device_id ahci_pci_tbl[] = {
 		.driver_data = board_ahci,
 
 	}, {
+		/* ASMedia ASM1061/ASM1062 - avoid MSI hang under NCQ / cache flushes */
+		PCI_VDEVICE(ASMEDIA, 0x0611),
+		.driver_data = board_ahci_no_msi,
+	}, {
+		PCI_VDEVICE(ASMEDIA, 0x0612),
+		.driver_data = board_ahci_no_msi,
+	}, {
+		PCI_VDEVICE(ASMEDIA, 0x1060),
+		.driver_data = board_ahci_no_msi,
+	}, {
+		PCI_VDEVICE(ASMEDIA, 0x1061),
+		.driver_data = board_ahci_no_msi,
+	}, {
+		PCI_VDEVICE(ASMEDIA, 0x1062),
+		.driver_data = board_ahci_no_msi,
+	}, {
 		/* Generic, PCI class code for AHCI */
 		PCI_DEVICE_CLASS(PCI_CLASS_STORAGE_SATA_AHCI, 0xffffff),
 		.driver_data = board_ahci,
