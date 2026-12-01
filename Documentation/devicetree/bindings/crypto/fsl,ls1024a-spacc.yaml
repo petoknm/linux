@@ -54,9 +54,9 @@ examples:
         #address-cells = <1>;
         #size-cells = <1>;
 
-        crypto@9b000000 {
+        crypto@9b040000 {
             compatible = "fsl,ls1024a-spacc";
-            reg = <0x9b000000 0x10000>;
+            reg = <0x9b040000 0x10000>;
             interrupts = <GIC_SPI 13 IRQ_TYPE_LEVEL_HIGH>;
             clocks = <&clk LS1024A_CLK_IPSEC_SPACC>;
             clock-names = "spacc";

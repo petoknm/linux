@@ -13,8 +13,8 @@
 #include <crypto/skcipher.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/dma-mapping.h>
-#include <linux/dmapool.h>
 #include <linux/err.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -102,9 +102,9 @@
 #define SPA_CTRL_ENCRYPT_IDX		24
 #define SPA_CTRL_KEY_EXP		29
 
-#define SPACC_MAX_DDT_ENTS		64
 #define SPACC_CIPHER_PG_SZ		128
 #define SPACC_CRYPTO_BASE_OFFSET	0x00040000
+#define SPACC_BOUNCE_SIZE		(64 * 1024)
 
 /* DDT format matching hardware descriptor */
 struct spacc_ddt {
@@ -130,11 +130,13 @@ struct spacc_dev {
 	int irq;
 	struct clk *clk;
 	struct reset_control *rst;
-	struct dma_pool *req_pool;
+	void *bounce_buf;
+	dma_addr_t bounce_dma;
+	struct spacc_ddt *ddt;
+	dma_addr_t ddt_dma;
 	struct crypto_engine *ce;
 	struct completion done;
 	int req_err;
-	unsigned int next_ctx;
 	bool is_spacc3;
 	struct spacc_alg algs[2];
 };
@@ -150,13 +152,6 @@ struct spacc_ctx {
 
 struct spacc_reqctx {
 	bool is_encrypt;
-	dma_addr_t src_addr;
-	dma_addr_t dst_addr;
-	int src_nents;
-	int dst_nents;
-	struct spacc_ddt *src_ddt;
-	struct spacc_ddt *dst_ddt;
-	u8 backup_iv[AES_BLOCK_SIZE];
 };
 
 static inline void spacc_memcpy_toio32(void __iomem *dst, const void *src, unsigned int bytes)
@@ -217,69 +212,21 @@ static int spacc_status_to_errno(u32 code)
 	}
 }
 
-static struct spacc_ddt *spacc_sg_to_ddt(struct spacc_dev *spacc,
-					 struct scatterlist *sgl,
-					 unsigned int nbytes,
-					 enum dma_data_direction dir,
-					 dma_addr_t *ddt_phys,
-					 int *out_nents)
-{
-	struct spacc_ddt *ddt;
-	struct scatterlist *cur;
-	int nents, mapped_ents, i;
-
-	nents = sg_nents_for_len(sgl, nbytes);
-	if (nents < 0)
-		return NULL;
-
-	mapped_ents = dma_map_sg(spacc->dev, sgl, nents, dir);
-	if (mapped_ents <= 0)
-		return NULL;
-
-	if (mapped_ents + 1 > SPACC_MAX_DDT_ENTS) {
-		dma_unmap_sg(spacc->dev, sgl, nents, dir);
-		return NULL;
-	}
-
-	ddt = dma_pool_alloc(spacc->req_pool, GFP_ATOMIC, ddt_phys);
-	if (!ddt) {
-		dma_unmap_sg(spacc->dev, sgl, nents, dir);
-		return NULL;
-	}
-
-	for_each_sg(sgl, cur, mapped_ents, i) {
-		unsigned int len = min_t(unsigned int, sg_dma_len(cur), nbytes);
-
-		ddt[i].p = sg_dma_address(cur);
-		ddt[i].len = len;
-		nbytes -= len;
-		if (nbytes == 0) {
-			i++;
-			break;
-		}
-	}
-	ddt[i].p = 0;
-	ddt[i].len = 0;
-
-	*out_nents = nents;
-	return ddt;
-}
-
 static irqreturn_t spacc_irq_handler(int irq, void *dev_id)
 {
 	struct spacc_dev *spacc = dev_id;
-	u32 stat = readl(spacc->pdu_regs + SPACC_REG_IRQ_STAT);
+	u32 stat = readl(spacc->crypto_regs + SPACC_REG_IRQ_STAT);
 
 	if (!(stat & (SPA_IRQ_STAT_STAT_MASK | SPA_IRQ_STAT_CMD)))
 		return IRQ_NONE;
 
 	/* Clear interrupt */
-	writel(stat, spacc->pdu_regs + SPACC_REG_IRQ_STAT);
-	if (spacc->crypto_regs != spacc->pdu_regs) {
-		u32 cstat = readl(spacc->crypto_regs + SPACC_REG_IRQ_STAT);
+	writel(stat, spacc->crypto_regs + SPACC_REG_IRQ_STAT);
+	if (spacc->pdu_regs != spacc->crypto_regs) {
+		u32 pstat = readl(spacc->pdu_regs + SPACC_REG_IRQ_STAT);
 
-		if (cstat)
-			writel(cstat, spacc->crypto_regs + SPACC_REG_IRQ_STAT);
+		if (pstat)
+			writel(pstat, spacc->pdu_regs + SPACC_REG_IRQ_STAT);
 	}
 
 	/* Check if FIFO has status */
@@ -291,7 +238,7 @@ static irqreturn_t spacc_irq_handler(int irq, void *dev_id)
 
 		spacc->req_err = spacc_status_to_errno(code);
 	} else {
-		spacc->req_err = 0;
+		spacc->req_err = -EIO;
 	}
 
 	complete(&spacc->done);
@@ -321,112 +268,102 @@ static int spacc_do_one_request(struct crypto_engine *ce, void *areq)
 	if (unlikely(ctx->use_fallback))
 		goto fallback;
 
-	/* For CBC decrypt, backup the IV before hardware processing */
-	if (ivsize && !rctx->is_encrypt)
-		scatterwalk_map_and_copy(rctx->backup_iv, req->src,
-					 req->cryptlen - ivsize, ivsize, 0);
+	/*
+	 * Process request in SPACC_BOUNCE_SIZE (64KB) chunks using the
+	 * preallocated coherent bounce buffer and single-entry DDT. This
+	 * avoids per-request scatterlist DMA mapping and non-coherent L1
+	 * cache / multi-entry DDT hazards while supporting arbitrary lengths.
+	 */
+	{
+		unsigned int offset = 0;
+		u8 cur_iv[AES_BLOCK_SIZE];
+		u8 next_iv[AES_BLOCK_SIZE];
 
-	/* Map scatterlists into DDT descriptors */
-	if (req->src == req->dst) {
-		rctx->src_ddt = spacc_sg_to_ddt(spacc, req->src, req->cryptlen,
-						DMA_BIDIRECTIONAL,
-						&rctx->src_addr, &rctx->src_nents);
-		if (!rctx->src_ddt) {
-			err = -ENOMEM;
-			goto fallback;
+		if (ivsize)
+			memcpy(cur_iv, req->iv, ivsize);
+
+		while (offset < req->cryptlen) {
+			unsigned int chunk = min_t(unsigned int,
+						   req->cryptlen - offset,
+						   SPACC_BOUNCE_SIZE);
+
+			scatterwalk_map_and_copy(spacc->bounce_buf, req->src,
+						 offset, chunk, 0);
+
+			if (ivsize && !rctx->is_encrypt)
+				memcpy(next_iv,
+				       (u8 *)spacc->bounce_buf + chunk - ivsize,
+				       ivsize);
+
+			spacc->ddt[0].p = spacc->bounce_dma;
+			spacc->ddt[0].len = chunk;
+			spacc->ddt[1].p = 0;
+			spacc->ddt[1].len = 0;
+
+			ctx_id = 0;
+			page = spacc->cipher_ctx_base;
+			spacc_memcpy_toio32(page, ctx->key, ctx->keylen);
+			if (ivsize)
+				spacc_memcpy_toio32(page + 32, cur_iv, ivsize);
+
+			writel(ctx->keylen | (ctx_id << SPA_KEY_SZ_CTX_INDEX_OFFSET) |
+			       (1U << SPA_KEY_SZ_CIPHER_OFFSET),
+			       spacc->crypto_regs + SPACC_REG_KEY_SZ);
+			writel(spacc->ddt_dma, spacc->crypto_regs + SPACC_REG_SRC_PTR);
+			writel(spacc->ddt_dma, spacc->crypto_regs + SPACC_REG_DST_PTR);
+			writel(0, spacc->crypto_regs + SPACC_REG_OFFSET);
+			spacc_write_proc_len(spacc, chunk);
+
+			ctrl = ctx->ctrl_default | (ctx_id << SPA_CTRL_CTX_IDX);
+			if (rctx->is_encrypt)
+				ctrl |= (1U << SPA_CTRL_ENCRYPT_IDX);
+			else
+				ctrl |= (1U << SPA_CTRL_KEY_EXP);
+
+			reinit_completion(&spacc->done);
+			wmb();
+			spacc_write_ctrl(spacc, ctrl);
+
+			time_left = wait_for_completion_timeout(&spacc->done,
+								msecs_to_jiffies(1000));
+			if (!time_left) {
+				if (!(readl(spacc->crypto_regs + SPACC_REG_FIFO_STAT) &
+				      SPA_FIFO_STAT_EMPTY)) {
+					u32 status, res;
+
+					writel(~0, spacc->crypto_regs + SPACC_REG_STAT_POP);
+					status = readl(spacc->crypto_regs + SPACC_REG_STATUS);
+					res = (status & SPA_STATUS_RES_CODE_MASK) >>
+					      SPA_STATUS_RES_CODE_OFFSET;
+					err = spacc_status_to_errno(res);
+				} else {
+					dev_err(spacc->dev, "SPACC request timed out\n");
+					err = -ETIMEDOUT;
+				}
+			} else {
+				err = spacc->req_err;
+			}
+
+			if (err)
+				break;
+
+			rmb();
+			if (ivsize) {
+				if (rctx->is_encrypt)
+					memcpy(cur_iv,
+					       (u8 *)spacc->bounce_buf + chunk - ivsize,
+					       ivsize);
+				else
+					memcpy(cur_iv, next_iv, ivsize);
+			}
+
+			scatterwalk_map_and_copy(spacc->bounce_buf, req->dst,
+						 offset, chunk, 1);
+			offset += chunk;
 		}
-		rctx->dst_ddt = rctx->src_ddt;
-		rctx->dst_addr = rctx->src_addr;
-		rctx->dst_nents = rctx->src_nents;
-	} else {
-		rctx->src_ddt = spacc_sg_to_ddt(spacc, req->src, req->cryptlen,
-						DMA_TO_DEVICE,
-						&rctx->src_addr, &rctx->src_nents);
-		if (!rctx->src_ddt) {
-			err = -ENOMEM;
-			goto fallback;
-		}
-		rctx->dst_ddt = spacc_sg_to_ddt(spacc, req->dst, req->cryptlen,
-						DMA_FROM_DEVICE,
-						&rctx->dst_addr, &rctx->dst_nents);
-		if (!rctx->dst_ddt) {
-			dma_unmap_sg(spacc->dev, req->src, rctx->src_nents, DMA_TO_DEVICE);
-			dma_pool_free(spacc->req_pool, rctx->src_ddt, rctx->src_addr);
-			err = -ENOMEM;
-			goto fallback;
-		}
-	}
 
-	/* Load context into engine memory */
-	ctx_id = (spacc->next_ctx++) & 0x1f;
-	page = spacc->cipher_ctx_base + (ctx_id * spacc->cipher_pg_sz);
-
-	/* Write key at offset 0 */
-	spacc_memcpy_toio32(page, ctx->key, ctx->keylen);
-
-	/* Write IV at offset 32 (0x20) if IV is used */
-	if (ivsize)
-		spacc_memcpy_toio32(page + 32, req->iv, ivsize);
-
-	/* Write key size register */
-	writel(ctx->keylen | (ctx_id << SPA_KEY_SZ_CTX_INDEX_OFFSET) |
-	       (1U << SPA_KEY_SZ_CIPHER_OFFSET),
-	       spacc->crypto_regs + SPACC_REG_KEY_SZ);
-
-	/* Write DMA descriptor pointers */
-	writel(rctx->src_addr, spacc->crypto_regs + SPACC_REG_SRC_PTR);
-	writel(rctx->dst_addr, spacc->crypto_regs + SPACC_REG_DST_PTR);
-	writel(0, spacc->crypto_regs + SPACC_REG_OFFSET);
-
-	/* Write lengths and offsets */
-	spacc_write_proc_len(spacc, req->cryptlen);
-
-	/* Build CTRL register */
-	ctrl = ctx->ctrl_default | (ctx_id << SPA_CTRL_CTX_IDX);
-	if (rctx->is_encrypt)
-		ctrl |= (1U << SPA_CTRL_ENCRYPT_IDX);
-	else
-		ctrl |= (1U << SPA_CTRL_KEY_EXP);
-
-	reinit_completion(&spacc->done);
-
-	/* Start operation by writing CTRL */
-	spacc_write_ctrl(spacc, ctrl);
-
-	/* Wait for completion with 1s timeout */
-	time_left = wait_for_completion_timeout(&spacc->done, msecs_to_jiffies(1000));
-	if (!time_left) {
-		if (!(readl(spacc->crypto_regs + SPACC_REG_FIFO_STAT) & SPA_FIFO_STAT_EMPTY)) {
-			writel(~0, spacc->crypto_regs + SPACC_REG_STAT_POP);
-			u32 status = readl(spacc->crypto_regs + SPACC_REG_STATUS);
-			u32 res = (status & SPA_STATUS_RES_CODE_MASK) >> SPA_STATUS_RES_CODE_OFFSET;
-
-			err = spacc_status_to_errno(res);
-		} else {
-			dev_err(spacc->dev, "SPACC request timed out\n");
-			err = -ETIMEDOUT;
-		}
-	} else {
-		err = spacc->req_err;
-	}
-
-	/* Free DDTs and unmap SG */
-	if (req->src == req->dst) {
-		dma_unmap_sg(spacc->dev, req->src, rctx->src_nents, DMA_BIDIRECTIONAL);
-		dma_pool_free(spacc->req_pool, rctx->src_ddt, rctx->src_addr);
-	} else {
-		dma_unmap_sg(spacc->dev, req->src, rctx->src_nents, DMA_TO_DEVICE);
-		dma_unmap_sg(spacc->dev, req->dst, rctx->dst_nents, DMA_FROM_DEVICE);
-		dma_pool_free(spacc->req_pool, rctx->src_ddt, rctx->src_addr);
-		dma_pool_free(spacc->req_pool, rctx->dst_ddt, rctx->dst_addr);
-	}
-
-	if (!err && ivsize) {
-		if (rctx->is_encrypt)
-			scatterwalk_map_and_copy(req->iv, req->dst,
-						 req->cryptlen - ivsize, ivsize, 0);
-		else
-			memcpy(req->iv, rctx->backup_iv, ivsize);
+		if (!err && ivsize)
+			memcpy(req->iv, cur_iv, ivsize);
 	}
 
 finalize:
@@ -672,7 +609,7 @@ static int spacc_probe(struct platform_device *pdev)
 	spacc->cipher_pg_sz = SPACC_CIPHER_PG_SZ;
 
 	/* Detect hardware version */
-	spacc_id = readl(spacc->pdu_regs + SPACC_REG_ID);
+	spacc_id = readl(spacc->crypto_regs + SPACC_REG_ID);
 	major = (spacc_id >> 4) & 0x0F;
 	if (major >= 3 || of_device_is_compatible(pdev->dev.of_node, "fsl,ls1024a-spacc") ||
 	    of_device_is_compatible(pdev->dev.of_node, "picochip,spacc-ls1024a"))
@@ -690,11 +627,17 @@ static int spacc_probe(struct platform_device *pdev)
 		goto err_reset_assert;
 	}
 
-	/* Allocate DMA pool for DDT descriptors */
-	spacc->req_pool = dmam_pool_create(dev_name(&pdev->dev), &pdev->dev,
-					   SPACC_MAX_DDT_ENTS * sizeof(struct spacc_ddt),
-					   8, 0);
-	if (!spacc->req_pool) {
+	/* Allocate coherent bounce buffer and single-entry DDT */
+	spacc->bounce_buf = dmam_alloc_coherent(&pdev->dev, SPACC_BOUNCE_SIZE,
+						&spacc->bounce_dma, GFP_KERNEL);
+	if (!spacc->bounce_buf) {
+		ret = -ENOMEM;
+		goto err_reset_assert;
+	}
+
+	spacc->ddt = dmam_alloc_coherent(&pdev->dev, 2 * sizeof(struct spacc_ddt),
+					 &spacc->ddt_dma, GFP_KERNEL);
+	if (!spacc->ddt) {
 		ret = -ENOMEM;
 		goto err_reset_assert;
 	}
@@ -718,9 +661,11 @@ static int spacc_probe(struct platform_device *pdev)
 	if (spacc->crypto_regs != spacc->pdu_regs)
 		writel(~0, spacc->crypto_regs + SPACC_REG_IRQ_STAT);
 
-	/* Set IRQ threshold to 1 and enable interrupts */
+	/* Set IRQ threshold to 1 and enable interrupts on crypto core */
 	writel(1 << SPA_IRQ_CTRL_STAT_CNT_OFFSET, spacc->crypto_regs + SPACC_REG_IRQ_CTRL);
-	writel(SPA_IRQ_EN_STAT_EN | SPA_IRQ_EN_GLBL_EN, spacc->pdu_regs + SPACC_REG_IRQ_EN);
+	writel(SPA_IRQ_EN_STAT_EN | SPA_IRQ_EN_GLBL_EN, spacc->crypto_regs + SPACC_REG_IRQ_EN);
+	if (spacc->pdu_regs != spacc->crypto_regs)
+		writel(SPA_IRQ_EN_STAT_EN | SPA_IRQ_EN_GLBL_EN, spacc->pdu_regs + SPACC_REG_IRQ_EN);
 
 	/* Initialize crypto engine */
 	spacc->ce = crypto_engine_alloc_init(&pdev->dev, true);
@@ -756,7 +701,9 @@ err_ce_stop:
 err_ce_exit:
 	crypto_engine_exit(spacc->ce);
 err_irq_disable:
-	writel(0, spacc->pdu_regs + SPACC_REG_IRQ_EN);
+	writel(0, spacc->crypto_regs + SPACC_REG_IRQ_EN);
+	if (spacc->pdu_regs != spacc->crypto_regs)
+		writel(0, spacc->pdu_regs + SPACC_REG_IRQ_EN);
 err_reset_assert:
 	if (spacc->rst)
 		reset_control_assert(spacc->rst);
@@ -777,7 +724,9 @@ static void spacc_remove(struct platform_device *pdev)
 	crypto_engine_stop(spacc->ce);
 	crypto_engine_exit(spacc->ce);
 
-	writel(0, spacc->pdu_regs + SPACC_REG_IRQ_EN);
+	writel(0, spacc->crypto_regs + SPACC_REG_IRQ_EN);
+	if (spacc->pdu_regs != spacc->crypto_regs)
+		writel(0, spacc->pdu_regs + SPACC_REG_IRQ_EN);
 
 	if (spacc->rst)
 		reset_control_assert(spacc->rst);
