@@ -290,19 +290,53 @@ static void comcerto_xor_register_init(struct comcerto_xor_chan *comcerto_xor_ch
 
 /* --------------------------- Miscellaneous functions --------------------------------*/
 
-static void comcerto_xor_run_tx_complete_actions(struct comcerto_xor_desc_slot *slot,
-						 struct comcerto_xor_chan *comcerto_xor_ch)
+static inline bool comcerto_xor_hw_busy(struct comcerto_xor_chan *chan)
 {
-	struct dma_async_tx_descriptor *tx = &slot->async_tx;
+	return (comcerto_xor_get_register_m2io_control(chan) & M2IO_START) ||
+	       (comcerto_xor_get_register_io2m_control(chan) & IO2M_START) ||
+	       (readl(M2IO_HEAD(chan)) != 0) ||
+	       (comcerto_xor_get_register_io2m_head(chan) != 0);
+}
 
-	BUG_ON(tx->cookie < 0);
+static void __comcerto_xor_start_pending(struct comcerto_xor_chan *chan)
+{
+	struct comcerto_xor_desc_slot *first, *prev = NULL, *iter, *tmp;
 
-	if (tx->cookie > 0) {
-		dma_cookie_complete(tx);
-		dma_descriptor_unmap(tx);
-		dmaengine_desc_get_callback_invoke(tx, NULL);
+	if (!list_empty(&chan->active_chain) || list_empty(&chan->pending_chain))
+		return;
+
+	if (comcerto_xor_hw_busy(chan))
+		return;
+
+	/*
+	 * Stop batching right after any DMA_PREP_FENCE descriptor so M2IO
+	 * of a dependent operation cannot race ahead of IO2M flushing the
+	 * fenced descriptor's output to DDR.
+	 */
+	list_for_each_entry_safe(iter, tmp, &chan->pending_chain, chain_node) {
+		list_move_tail(&iter->chain_node, &chan->active_chain);
+		if (iter->async_tx.flags & DMA_PREP_FENCE)
+			break;
 	}
-	dma_run_dependencies(tx);
+
+	list_for_each_entry(iter, &chan->active_chain, chain_node) {
+		comcerto_set_next_desc_inbound(iter, 0);
+		comcerto_set_next_desc_outbound(iter, 0);
+		if (prev) {
+			comcerto_set_next_desc_inbound(prev, iter->async_tx.phys);
+			comcerto_set_next_desc_outbound(prev, iter->hw_desc_outbound_dma);
+		}
+		prev = iter;
+	}
+
+	first = list_first_entry(&chan->active_chain,
+				 struct comcerto_xor_desc_slot, chain_node);
+	WRITE_ONCE(chan->hw_done_irq, false);
+	/* Ensure all descriptor fields are committed before starting hardware */
+	wmb();
+	/* Arm outbound IO2M before starting inbound M2IO */
+	comcerto_xor_set_register_io2m_head(chan, first->hw_desc_outbound_dma);
+	comcerto_xor_set_register_m2io_head(chan, first->async_tx.phys);
 }
 
 static int comcerto_xor_clean_completed_slots(struct comcerto_xor_chan *comcerto_xor_ch)
@@ -318,60 +352,72 @@ static int comcerto_xor_clean_completed_slots(struct comcerto_xor_chan *comcerto
 	return 0;
 }
 
-static void __comcerto_xor_slot_cleanup(struct comcerto_xor_chan *comcerto_xor_ch)
-{
-	struct comcerto_xor_desc_slot *iter, *__iter;
-	u32 current_desc = comcerto_xor_get_register_io2m_head(comcerto_xor_ch);
-	int seen_current = 0;
-
-	comcerto_xor_clean_completed_slots(comcerto_xor_ch);
-
-	list_for_each_entry_safe(iter, __iter, &comcerto_xor_ch->chain, chain_node) {
-		prefetch(__iter);
-		prefetch(&__iter->async_tx);
-
-		if (seen_current)
-			break;
-
-		if (iter->hw_desc_outbound_dma == current_desc) {
-			seen_current = 1;
-
-			/*
-			 * When we arrived here, the hardware may be in two
-			 * possible situations:
-			 *    1. Not working, stopped
-			 *    2. Working on current_desc
-			 * For case 1, following if statement will be false and we'll
-			 * continue to clean this slot.
-			 * For case 2, we just break and leave the last slot
-			 * to be cleaned at next execution.
-			 */
-			if (!(comcerto_xor_get_register_m2io_control(comcerto_xor_ch) & 0x1) &&
-			    !(comcerto_xor_get_register_io2m_control(comcerto_xor_ch) & 0x1))
-				break;
-		}
-
-		if (iter->xor_check_result && iter->async_tx.cookie) {
-			if (comcerto_get_fstatus0_outbound(iter) & 0x1)
-				*iter->xor_check_result |= SUM_CHECK_P_RESULT;
-			else
-				*iter->xor_check_result = 0;
-		}
-
-		comcerto_xor_run_tx_complete_actions(iter, comcerto_xor_ch);
-		list_del(&iter->chain_node);
-		if (!async_tx_test_ack(&iter->async_tx))
-			list_add_tail(&iter->completed_node, &comcerto_xor_ch->completed_slots);
-		else
-			iter->busy = 0;
-	}
-}
-
 static void comcerto_xor_slot_cleanup(struct comcerto_xor_chan *comcerto_xor_ch)
 {
+	struct comcerto_xor_desc_slot *iter, *__iter;
+	LIST_HEAD(done_list);
+
 	spin_lock_bh(&comcerto_xor_ch->lock);
-	__comcerto_xor_slot_cleanup(comcerto_xor_ch);
+	comcerto_xor_clean_completed_slots(comcerto_xor_ch);
+
+	if (!list_empty(&comcerto_xor_ch->active_chain) &&
+	    READ_ONCE(comcerto_xor_ch->hw_done_irq)) {
+		if (!comcerto_xor_hw_busy(comcerto_xor_ch)) {
+			WRITE_ONCE(comcerto_xor_ch->hw_done_irq, false);
+			/* Ensure hardware descriptor status writes are visible before reading */
+			rmb();
+
+			list_for_each_entry_safe(iter, __iter, &comcerto_xor_ch->active_chain, chain_node) {
+				struct dma_async_tx_descriptor *tx = &iter->async_tx;
+
+				if (iter->xor_check_result && tx->cookie > 0) {
+					if (comcerto_get_fstatus0_outbound(iter) & 0x1)
+						*iter->xor_check_result |= SUM_CHECK_P_RESULT;
+					else
+						*iter->xor_check_result = 0;
+				}
+
+				BUG_ON(tx->cookie < 0);
+				if (tx->cookie > 0) {
+					dma_descriptor_unmap(tx);
+					dma_cookie_complete(tx);
+				}
+
+				list_move_tail(&iter->chain_node, &done_list);
+			}
+		} else {
+			/*
+			 * IRQFLST already fired and was cleared while M2IO/IO2M
+			 * busy bit was still deasserting; reschedule tasklet so
+			 * we never drop completion of the finished batch.
+			 */
+			tasklet_schedule(&comcerto_xor_ch->irq_tasklet);
+		}
+	}
+
+	__comcerto_xor_start_pending(comcerto_xor_ch);
 	spin_unlock_bh(&comcerto_xor_ch->lock);
+
+	/* Invoke callbacks and dependencies outside the channel lock */
+	list_for_each_entry(iter, &done_list, chain_node) {
+		struct dma_async_tx_descriptor *tx = &iter->async_tx;
+
+		dmaengine_desc_get_callback_invoke(tx, NULL);
+		dma_run_dependencies(tx);
+	}
+
+	if (!list_empty(&done_list)) {
+		spin_lock_bh(&comcerto_xor_ch->lock);
+		list_for_each_entry_safe(iter, __iter, &done_list, chain_node) {
+			list_del_init(&iter->chain_node);
+			if (!async_tx_test_ack(&iter->async_tx))
+				list_add_tail(&iter->completed_node,
+					      &comcerto_xor_ch->completed_slots);
+			else
+				iter->busy = 0;
+		}
+		spin_unlock_bh(&comcerto_xor_ch->lock);
+	}
 }
 
 static void comcerto_xor_tasklet(struct tasklet_struct *t)
@@ -440,68 +486,36 @@ static enum dma_status comcerto_xor_status(struct dma_chan *chan,
 	return dma_cookie_status(chan, cookie, txstate);
 }
 
-static void __comcerto_xor_issue_pending(struct comcerto_xor_chan *comcerto_xor_ch)
-{
-	if (comcerto_xor_ch->pending >= COMCERTO_XOR_THRESHOLD && comcerto_xor_ch->to_be_started) {
-		comcerto_xor_ch->pending = 0;
-		/* Ensure descriptor memory is committed before starting hardware */
-		wmb();
-		comcerto_xor_set_register_m2io_head(comcerto_xor_ch,
-						    comcerto_xor_ch->to_be_started->async_tx.phys);
-		comcerto_xor_set_register_io2m_head(comcerto_xor_ch,
-						    comcerto_xor_ch->to_be_started->hw_desc_outbound_dma);
-		comcerto_xor_ch->to_be_started = NULL;
-	}
-}
-
 static void comcerto_xor_issue_pending(struct dma_chan *chan)
 {
 	struct comcerto_xor_chan *comcerto_xor_ch = to_comcerto_xor_chan(chan);
 
 	spin_lock_bh(&comcerto_xor_ch->lock);
-	__comcerto_xor_issue_pending(comcerto_xor_ch);
+	if (!list_empty(&comcerto_xor_ch->active_chain) &&
+	    !comcerto_xor_hw_busy(comcerto_xor_ch))
+		tasklet_schedule(&comcerto_xor_ch->irq_tasklet);
+	else
+		__comcerto_xor_start_pending(comcerto_xor_ch);
 	spin_unlock_bh(&comcerto_xor_ch->lock);
 }
 
 static dma_cookie_t comcerto_xor_tx_submit(struct dma_async_tx_descriptor *tx)
 {
 	struct comcerto_xor_desc_slot *slot = to_comcerto_xor_slot(tx);
-	struct comcerto_xor_desc_slot *old_chain_tail;
-	dma_cookie_t cookie;
-	struct comcerto_xor_chan *comcerto_xor_ch;
 	struct dma_chan *chan = tx->chan;
-
-	comcerto_xor_ch = to_comcerto_xor_chan(chan);
+	struct comcerto_xor_chan *comcerto_xor_ch = to_comcerto_xor_chan(chan);
+	dma_cookie_t cookie;
 
 	spin_lock_bh(&comcerto_xor_ch->lock);
 	cookie = dma_cookie_assign(tx);
-
-	if (list_empty(&comcerto_xor_ch->chain)) {
-		list_add_tail(&slot->chain_node, &comcerto_xor_ch->chain);
-		comcerto_xor_ch->to_be_started = slot;
-		comcerto_xor_ch->pending++;
-		__comcerto_xor_issue_pending(comcerto_xor_ch);
-	} else {
-		old_chain_tail = list_entry(comcerto_xor_ch->chain.prev,
-					    struct comcerto_xor_desc_slot,
-					    chain_node);
-
-		list_add_tail(&slot->chain_node, &comcerto_xor_ch->chain);
-
-		comcerto_set_next_desc_outbound(old_chain_tail, slot->hw_desc_outbound_dma);
-		comcerto_set_next_desc_inbound(old_chain_tail, slot->async_tx.phys);
-		/* Ensure next descriptor fields are visible before checking status */
-		wmb();
-
-		if (!(comcerto_xor_get_register_m2io_control(comcerto_xor_ch) & 0x1) &&
-		    !(comcerto_xor_get_register_io2m_control(comcerto_xor_ch) & 0x1)) {
-			if (!comcerto_xor_ch->to_be_started)
-				comcerto_xor_ch->to_be_started = slot;
-			comcerto_xor_ch->pending++;
-			__comcerto_xor_issue_pending(comcerto_xor_ch);
-		}
-	}
+	list_add_tail(&slot->chain_node, &comcerto_xor_ch->pending_chain);
+	if (!list_empty(&comcerto_xor_ch->active_chain) &&
+	    !comcerto_xor_hw_busy(comcerto_xor_ch))
+		tasklet_schedule(&comcerto_xor_ch->irq_tasklet);
+	else
+		__comcerto_xor_start_pending(comcerto_xor_ch);
 	spin_unlock_bh(&comcerto_xor_ch->lock);
+
 	return cookie;
 }
 
@@ -515,7 +529,12 @@ static void comcerto_xor_free_chan_resources(struct dma_chan *chan)
 
 	spin_lock_bh(&comcerto_xor_ch->lock);
 
-	list_for_each_entry_safe(iter, __iter, &comcerto_xor_ch->chain, chain_node) {
+	list_for_each_entry_safe(iter, __iter, &comcerto_xor_ch->active_chain, chain_node) {
+		in_use_descs++;
+		list_del(&iter->chain_node);
+	}
+
+	list_for_each_entry_safe(iter, __iter, &comcerto_xor_ch->pending_chain, chain_node) {
 		in_use_descs++;
 		list_del(&iter->chain_node);
 	}
@@ -701,6 +720,8 @@ static irqreturn_t comcerto_xor_interrupt_handler(int irq, void *data)
 
 	if (intr_cause & IRQ_IRQFLST) {
 		comcerto_xor_set_register_io2m_irq_status(comcerto_xor_ch, 1 << 1);
+		WRITE_ONCE(comcerto_xor_ch->hw_done_irq, true);
+		smp_wmb();
 		do_taskset = 1;
 	}
 
@@ -1079,6 +1100,133 @@ out:
 	return err;
 }
 
+#define COMCERTO_XOR_BURST_TEST_CNT 16
+static int comcerto_xor_burst_self_test(struct comcerto_xor_device *device)
+{
+	struct page *srcs0[COMCERTO_XOR_BURST_TEST_CNT] = { };
+	struct page *srcs1[COMCERTO_XOR_BURST_TEST_CNT] = { };
+	struct page *dsts[COMCERTO_XOR_BURST_TEST_CNT] = { };
+	dma_addr_t src0_dmas[COMCERTO_XOR_BURST_TEST_CNT] = { };
+	dma_addr_t src1_dmas[COMCERTO_XOR_BURST_TEST_CNT] = { };
+	dma_addr_t dst_dmas[COMCERTO_XOR_BURST_TEST_CNT] = { };
+	dma_cookie_t cookies[COMCERTO_XOR_BURST_TEST_CNT];
+	struct dma_chan *dma_chan;
+	struct device *dev;
+	unsigned long deadline;
+	int i, j, err = 0;
+
+	dma_chan = list_first_entry(&device->device.channels,
+				    struct dma_chan, device_node);
+	dev = dma_chan->device->dev;
+
+	if (comcerto_xor_alloc_chan_resources(dma_chan) < COMCERTO_XOR_BURST_TEST_CNT)
+		return -ENOMEM;
+
+	for (i = 0; i < COMCERTO_XOR_BURST_TEST_CNT; i++) {
+		u8 *s0, *s1;
+
+		srcs0[i] = alloc_page(GFP_KERNEL);
+		srcs1[i] = alloc_page(GFP_KERNEL);
+		dsts[i] = alloc_page(GFP_KERNEL);
+		if (!srcs0[i] || !srcs1[i] || !dsts[i]) {
+			err = -ENOMEM;
+			goto out_cleanup;
+		}
+		s0 = page_address(srcs0[i]);
+		s1 = page_address(srcs1[i]);
+		for (j = 0; j < PAGE_SIZE; j++) {
+			s0[j] = (u8)((j + i * 17) ^ 0xA5);
+			s1[j] = (u8)((j * 3 + i * 31) ^ 0x5A);
+		}
+		memset(page_address(dsts[i]), 0, PAGE_SIZE);
+
+		dst_dmas[i] = dma_map_page(dev, dsts[i], 0, PAGE_SIZE, DMA_FROM_DEVICE);
+		if (dma_mapping_error(dev, dst_dmas[i])) {
+			dst_dmas[i] = 0;
+			err = -ENOMEM;
+			goto out_cleanup;
+		}
+		src0_dmas[i] = dma_map_page(dev, srcs0[i], 0, PAGE_SIZE, DMA_TO_DEVICE);
+		if (dma_mapping_error(dev, src0_dmas[i])) {
+			src0_dmas[i] = 0;
+			err = -ENOMEM;
+			goto out_cleanup;
+		}
+		src1_dmas[i] = dma_map_page(dev, srcs1[i], 0, PAGE_SIZE, DMA_TO_DEVICE);
+		if (dma_mapping_error(dev, src1_dmas[i])) {
+			src1_dmas[i] = 0;
+			err = -ENOMEM;
+			goto out_cleanup;
+		}
+	}
+
+	/* Submit all descriptors back-to-back to exercise queuing and busy-bit logic */
+	for (i = 0; i < COMCERTO_XOR_BURST_TEST_CNT; i++) {
+		struct dma_async_tx_descriptor *tx;
+		dma_addr_t pair[2] = { src0_dmas[i], src1_dmas[i] };
+
+		tx = comcerto_xor_prep_dma_xor(dma_chan, dst_dmas[i], pair, 2,
+					       PAGE_SIZE, DMA_CTRL_ACK);
+		if (!tx) {
+			err = -ENODEV;
+			goto out_cleanup;
+		}
+		cookies[i] = comcerto_xor_tx_submit(tx);
+		if (dma_submit_error(cookies[i])) {
+			err = -ENODEV;
+			goto out_cleanup;
+		}
+	}
+	comcerto_xor_issue_pending(dma_chan);
+
+	/* Poll immediately (no sleep before first status check) */
+	deadline = jiffies + msecs_to_jiffies(200);
+	while (comcerto_xor_status(dma_chan, cookies[COMCERTO_XOR_BURST_TEST_CNT - 1],
+				   NULL) != DMA_COMPLETE) {
+		if (time_after(jiffies, deadline)) {
+			dev_err(dev, "Self-test burst timed out, disabling\n");
+			err = -ENODEV;
+			goto out_cleanup;
+		}
+		cpu_relax();
+	}
+
+	for (i = 0; i < COMCERTO_XOR_BURST_TEST_CNT; i++) {
+		u8 *s0 = page_address(srcs0[i]);
+		u8 *s1 = page_address(srcs1[i]);
+		u8 *d = page_address(dsts[i]);
+
+		dma_sync_single_for_cpu(dev, dst_dmas[i], PAGE_SIZE, DMA_FROM_DEVICE);
+		for (j = 0; j < PAGE_SIZE; j++) {
+			if (d[j] != (u8)(s0[j] ^ s1[j])) {
+				dev_err(dev,
+					"Self-test burst failed compare on slot %d byte %d, disabling\n",
+					i, j);
+				err = -ENODEV;
+				goto out_cleanup;
+			}
+		}
+	}
+
+out_cleanup:
+	for (i = 0; i < COMCERTO_XOR_BURST_TEST_CNT; i++) {
+		if (src0_dmas[i])
+			dma_unmap_page(dev, src0_dmas[i], PAGE_SIZE, DMA_TO_DEVICE);
+		if (src1_dmas[i])
+			dma_unmap_page(dev, src1_dmas[i], PAGE_SIZE, DMA_TO_DEVICE);
+		if (dst_dmas[i])
+			dma_unmap_page(dev, dst_dmas[i], PAGE_SIZE, DMA_FROM_DEVICE);
+		if (srcs0[i])
+			__free_page(srcs0[i]);
+		if (srcs1[i])
+			__free_page(srcs1[i]);
+		if (dsts[i])
+			__free_page(dsts[i]);
+	}
+	comcerto_xor_free_chan_resources(dma_chan);
+	return err;
+}
+
 static int comcerto_xor_probe(struct platform_device *pdev)
 {
 	struct comcerto_xor_device *comcerto_xor_dev;
@@ -1112,9 +1260,16 @@ static int comcerto_xor_probe(struct platform_device *pdev)
 			return -ENOMEM;
 	}
 
+	/*
+	 * Advertise DMA_XOR only:
+	 * - Omitting DMA_MEMCPY avoids Linux async_tx RAID5 overlapping
+	 *   async_memcpy (DMA_FROM_DEVICE) and async_xor (DMA_TO_DEVICE) on
+	 *   the same stripe cache page on non-coherent ARMv7 SMP.
+	 * - Omitting DMA_XOR_VAL avoids sporadic IO2M IRQFLSH hardware errors
+	 *   on zero-length outbound descriptors during RAID5 resync/check;
+	 *   CPU arm4regs xor_blocks handles zero-sum validation cleanly.
+	 */
 	dma_cap_set(DMA_XOR, dma_dev->cap_mask);
-	dma_cap_set(DMA_XOR_VAL, dma_dev->cap_mask);
-	dma_cap_set(DMA_MEMCPY, dma_dev->cap_mask);
 
 	dma_dev->dev = &pdev->dev;
 	dma_dev->device_alloc_chan_resources = comcerto_xor_alloc_chan_resources;
@@ -1133,7 +1288,6 @@ static int comcerto_xor_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	comcerto_xor_ch->device = comcerto_xor_dev;
-	comcerto_xor_ch->pending = 0;
 	comcerto_xor_ch->slot_allocated = 0;
 	comcerto_xor_ch->mmr_base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(comcerto_xor_ch->mmr_base))
@@ -1148,7 +1302,8 @@ static int comcerto_xor_probe(struct platform_device *pdev)
 
 	spin_lock_init(&comcerto_xor_ch->lock);
 	INIT_LIST_HEAD(&comcerto_xor_ch->all_slots);
-	INIT_LIST_HEAD(&comcerto_xor_ch->chain);
+	INIT_LIST_HEAD(&comcerto_xor_ch->active_chain);
+	INIT_LIST_HEAD(&comcerto_xor_ch->pending_chain);
 	INIT_LIST_HEAD(&comcerto_xor_ch->completed_slots);
 	comcerto_xor_ch->chan.device = dma_dev;
 	dma_cookie_init(&comcerto_xor_ch->chan);
@@ -1160,6 +1315,11 @@ static int comcerto_xor_probe(struct platform_device *pdev)
 	if (dma_has_cap(DMA_XOR, dma_dev->cap_mask)) {
 		ret = comcerto_xor_xor_self_test(comcerto_xor_dev);
 		dev_dbg(&pdev->dev, "xor self test returned %d\n", ret);
+		if (ret)
+			return ret;
+
+		ret = comcerto_xor_burst_self_test(comcerto_xor_dev);
+		dev_dbg(&pdev->dev, "burst self test returned %d\n", ret);
 		if (ret)
 			return ret;
 	}

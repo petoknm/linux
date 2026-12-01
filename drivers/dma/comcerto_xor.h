@@ -45,6 +45,9 @@
 #define M2IO_DONOSTOP		BIT(3)
 #define M2IO_DONOSTA		BIT(4)
 
+/* IO to Mem Control */
+#define IO2M_START		BIT(0)
+
 /* IO to Mem: DMA Control */
 #define IO2M_IRQFRDYN		BIT(0)
 #define IO2M_IRQFLST		BIT(1)
@@ -97,17 +100,17 @@ struct comcerto_xor_desc_slot {
 };
 
 struct comcerto_xor_chan {
-	int                         pending;
 	int                         slot_allocated;
+	bool                        hw_done_irq;
 	spinlock_t                  lock;
 	void __iomem                *mmr_base;
 	struct list_head            all_slots;
-	struct list_head            chain;
+	struct list_head            active_chain;
+	struct list_head            pending_chain;
 	struct list_head            completed_slots;
 	struct comcerto_xor_device  *device;
 	struct dma_chan             chan;
 	struct comcerto_xor_desc_slot *last_used;
-	struct comcerto_xor_desc_slot *to_be_started;
 	struct tasklet_struct       irq_tasklet;
 };
 
