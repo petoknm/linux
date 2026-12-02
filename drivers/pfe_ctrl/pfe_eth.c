@@ -880,7 +880,7 @@ static void pfe_eth_get_wol(struct net_device *dev, struct ethtool_wolinfo *wol)
 	if(priv->wol & EMAC_WOL_ARP)
 		wol->wolopts |= WAKE_ARP;
 	if(priv->wol & EMAC_WOL_MULTI)
-		wol->wolopts |= WAKE_UCAST;
+		wol->wolopts |= WAKE_MCAST;
 	if(priv->wol & EMAC_WOL_SPEC_ADDR)
 		wol->wolopts |= WAKE_UCAST;
 
@@ -1833,7 +1833,8 @@ static void pfe_eth_set_device_wakeup(struct pfe *pfe)
 	int i;
 	int wake = 0;
 
-	for(i = 0; i < NUM_GEMAC_SUPPORT; i++)
+	for (i = 0; i < NUM_GEMAC_SUPPORT; i++)
+		if (pfe->eth.eth_priv[i])
 			wake |= pfe->eth.eth_priv[i]->wol;
 
 	device_set_wakeup_enable(pfe->dev, wake);
