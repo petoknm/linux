@@ -207,9 +207,8 @@
 		reg = <0x0a>;
 	};
 
-	ds1340: rtc@68 {
-		/* compatible = "dallas,ds1340"; */
-		compatible = "zyxel,rtc";
+	ht1382: rtc@68 {
+		compatible = "holtek,ht1382", "zyxel,rtc";
 		reg = <0x68>;
 	};
 };
