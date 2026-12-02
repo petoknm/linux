@@ -778,10 +778,10 @@ static int pfe_eth_stats_count(struct net_device *dev, int sset)
  */
 static void pfe_eth_get_drvinfo(struct net_device *dev, struct ethtool_drvinfo *drvinfo)
 {
-	strncpy(drvinfo->driver, DRV_NAME, COMCERTO_INFOSTR_LEN);
-	strncpy(drvinfo->version, comcerto_eth_driver_version, COMCERTO_INFOSTR_LEN);
-	strncpy(drvinfo->fw_version, "N/A", COMCERTO_INFOSTR_LEN);
-	strncpy(drvinfo->bus_info, "N/A", COMCERTO_INFOSTR_LEN);
+	strscpy(drvinfo->driver, DRV_NAME, COMCERTO_INFOSTR_LEN);
+	strscpy(drvinfo->version, comcerto_eth_driver_version, COMCERTO_INFOSTR_LEN);
+	strscpy(drvinfo->fw_version, "N/A", COMCERTO_INFOSTR_LEN);
+	strscpy(drvinfo->bus_info, "N/A", COMCERTO_INFOSTR_LEN);
 	drvinfo->testinfo_len = 0;
 	drvinfo->regdump_len = 0;
 	drvinfo->eedump_len = 0;

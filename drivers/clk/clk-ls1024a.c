@@ -640,25 +640,27 @@ static unsigned long ls1024a_clkgen_recalc_rate(struct clk_hw *hw,
 	return parent_rate / divider;
 }
 
-static long ls1024a_clkgen_round_rate(struct clk_hw *hw,
-		unsigned long rate, unsigned long *parent_rate)
+static int ls1024a_clkgen_determine_rate(struct clk_hw *hw,
+		struct clk_rate_request *req)
 {
 	unsigned long div;
 	unsigned long newrate;
 	struct clk_ls1024a_clkgen *clkgen = to_clk_ls1024a_clkgen(hw);
 
-	if (rate > clkgen->max_rate) {
+	if (req->rate > clkgen->max_rate) {
 		return -EINVAL;
 	}
-	if (rate > *parent_rate)
-		return *parent_rate;
+	if (req->rate > req->best_parent_rate) {
+		req->rate = req->best_parent_rate;
+		return 0;
+	}
 
-	div = DIV_ROUND_CLOSEST(*parent_rate, rate);
+	div = DIV_ROUND_CLOSEST(req->best_parent_rate, req->rate);
 	if (div == 0)
 		div = 1;
 	if (div > DIV_CNTRL_DIVIDER_MAX)
 		div = DIV_CNTRL_DIVIDER_MAX;
-	newrate = *parent_rate / div;
+	newrate = req->best_parent_rate / div;
 	/* Ensure the rate do not become higher than the maximum acceptable
 	 * rate after rounding to the closest divider.
 	 */
@@ -670,9 +672,10 @@ static long ls1024a_clkgen_round_rate(struct clk_hw *hw,
 					newrate);
 			return -EINVAL; /* Clock cannot be slow enough */
 		}
-		newrate = *parent_rate / div;
+		newrate = req->best_parent_rate / div;
 	}
-	return newrate;
+	req->rate = newrate;
+	return 0;
 }
 
 static int ls1024a_clkgen_set_rate(struct clk_hw *hw,
@@ -752,7 +755,7 @@ static const struct clk_ops ls1024a_clkgen_ops = {
 	.enable = ls1024a_clkgen_enable,
 	.disable = ls1024a_clkgen_disable,
 	.recalc_rate = ls1024a_clkgen_recalc_rate,
-	.round_rate = ls1024a_clkgen_round_rate,
+	.determine_rate = ls1024a_clkgen_determine_rate,
 	.is_enabled = ls1024a_clkgen_is_enabled,
 	.get_parent = ls1024a_clkgen_get_parent,
 	.set_rate = ls1024a_clkgen_set_rate,

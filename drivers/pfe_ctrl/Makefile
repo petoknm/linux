@@ -43,11 +43,11 @@ all: version config modules
 modules clean:
 	make CROSS_COMPILE="$(CROSS_COMPILE)" V=1 ARCH=$(ARCH) -C $(KERNELDIR) M=`pwd` $@
 
-ccflags-y += -Werror -include $(PWD)/$(src)/$(PFE_DIR)/c2000/version.h -I$(src)/$(PFE_DIR)/c2000 -I$(src)/$(PFE_DIR)/common -I$(src) -DENDIAN_LITTLE -DGCC_TOOLCHAIN -DCOMCERTO_2000 -DCOMCERTO_2000_CONTROL
+ccflags-y += -Werror -include $(srctree)/$(src)/$(PFE_DIR)/c2000/version.h -I$(src)/$(PFE_DIR)/c2000 -I$(src)/$(PFE_DIR)/common -I$(src) -DENDIAN_LITTLE -DGCC_TOOLCHAIN -DCOMCERTO_2000 -DCOMCERTO_2000_CONTROL
 
 ccflags-y += -I$(srctree)/arch/arm/mach-comcerto/include
 
-ldflags-y += -T$(PWD)/$(src)/control_link.lds
+ldflags-y += -T$(srctree)/$(src)/control_link.lds
 
 obj-m += pfe.o
 

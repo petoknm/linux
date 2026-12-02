@@ -383,7 +383,7 @@ static int ls1024a_pcie_init_irq(struct ls1024a_pcie *pcie,
 		return -ENODEV;
 	}
 
-	pcie->irq_domain = irq_domain_add_linear(intc_node,
+	pcie->irq_domain = irq_domain_create_linear(of_fwnode_handle(intc_node),
 						LS1024A_PCIE_INTC_NUM_INTS,
 						&intc_domain_ops, pp);
 	if (!pcie->irq_domain) {

@@ -68,7 +68,7 @@ static int MC4_Get_Hash_Snapshot(int mc4_hash_index, int mc4_tot_entries, PMC4Co
 			POnifDesc pOnif;
 			output_index = pMC4Entry->mcdest.listeners[j].output_index;
 			pOnif = get_onif_by_index(output_index);
-			strncpy((char *)pMC4Snapshot->output_list[i].output_device_str, (char *)pOnif->name, 11);
+			strscpy((char *)pMC4Snapshot->output_list[i].output_device_str, (char *)pOnif->name, 11);
 			pMC4Snapshot->output_list[i].timer = pMC4Entry->mcdest.listeners[j].timer;
 			pMC4Snapshot->output_list[i].shaper_mask= pMC4Entry->mcdest.listeners[j].shaper_mask;
                      	pMC4Snapshot->output_list[i].uc_bit = (pMC4Entry->mcdest.listeners[j].uc_bit);
@@ -234,7 +234,7 @@ static int MC6_Get_Hash_Snapshot(int mc6_hash_index, int mc6_tot_entries, PMC6Co
 			POnifDesc pOnif;
 			output_index = pMC6Entry->mcdest.listeners[j].output_index;
 			pOnif = get_onif_by_index(output_index);
-			strncpy((char *)pMC6Snapshot->output_list[i].output_device_str, (char *)pOnif->name, 11);
+			strscpy((char *)pMC6Snapshot->output_list[i].output_device_str, (char *)pOnif->name, 11);
 			pMC6Snapshot->output_list[i].timer = pMC6Entry->mcdest.listeners[j].timer;
 	              	pMC6Snapshot->output_list[i].shaper_mask= pMC6Entry->mcdest.listeners[j].shaper_mask;
 			pMC6Snapshot->output_list[i].uc_bit = pMC6Entry->mcdest.listeners[j].uc_bit;

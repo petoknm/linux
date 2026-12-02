@@ -2422,10 +2422,10 @@ static const struct net_device_ops vwd_netdev_ops = {
  */
 static void pfe_vwd_vap_get_drvinfo(struct net_device *dev, struct ethtool_drvinfo *drvinfo)
 {
-	strncpy(drvinfo->driver, "VWD", COMCERTO_INFOSTR_LEN);
-	strncpy(drvinfo->version, "1.0", COMCERTO_INFOSTR_LEN);
-	strncpy(drvinfo->fw_version, "N/A", COMCERTO_INFOSTR_LEN);
-	strncpy(drvinfo->bus_info, "N/A", COMCERTO_INFOSTR_LEN);
+	strscpy(drvinfo->driver, "VWD", COMCERTO_INFOSTR_LEN);
+	strscpy(drvinfo->version, "1.0", COMCERTO_INFOSTR_LEN);
+	strscpy(drvinfo->fw_version, "N/A", COMCERTO_INFOSTR_LEN);
+	strscpy(drvinfo->bus_info, "N/A", COMCERTO_INFOSTR_LEN);
 	drvinfo->testinfo_len = 0;
 	drvinfo->regdump_len = 0;
 	drvinfo->eedump_len = 0;
@@ -2826,7 +2826,7 @@ static int pfe_vwd_handle_vap( struct pfe_vwd_priv_s *priv, struct vap_cmd_s *cm
 					vap->dev = NULL;
 					vap->state = VAP_ST_CLOSE;
 					spin_unlock_bh(&priv->vaplock);
-					dev_deactivate(dev);
+					dev_deactivate(dev, true);
 					/* We are already in rtnl_lock context*/
 					unregister_netdevice(dev);
 					rtnl_unlock();
@@ -3035,7 +3035,7 @@ static int pfe_vwd_down( struct pfe_vwd_priv_s *priv )
 
 			sysfs_remove_group(vap->vap_kobj, &vap_attr_group);
 			kobject_put(vap->vap_kobj);
-			dev_deactivate(vap->dev);
+			dev_deactivate(vap->dev, true);
 			unregister_netdev(vap->dev);
 			free_netdev(vap->dev);
 			vap->state = VAP_ST_CLOSE;

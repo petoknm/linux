@@ -32,8 +32,7 @@ static void M_tx_port_update(PPortUpdateCommand cmd)
 {
 	char *if_name = get_onif_name(phy_port[cmd->portid].itf.index);
 
-	strncpy(if_name, cmd->ifname, INTERFACE_NAME_LENGTH);
-	if_name[INTERFACE_NAME_LENGTH - 1] = '\0';
+	strscpy(if_name, cmd->ifname, INTERFACE_NAME_LENGTH);
 }
 
 static U16 M_tx_cmdproc(U16 cmd_code, U16 cmd_len, U16 *pcmd)

@@ -89,11 +89,10 @@ void dw_handle_msi_irq(struct dw_pcie_rp *pp)
 #else
 /* MSI int handler
  */
-irqreturn_t dw_handle_msi_irq(struct dw_pcie_rp *pp)
+void dw_handle_msi_irq(struct dw_pcie_rp *pp)
 {
 	unsigned long val, mask;
 	unsigned int pos, mask0;
-	irqreturn_t ret = IRQ_NONE;
 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
 
 	val = dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS);
@@ -103,7 +102,6 @@ continue_handle:
 	pos = 0;
 
 	while (val) {
-		ret = IRQ_HANDLED;
 		mask0 = 1 << pos;
 
 		if (val & mask0) {
@@ -124,8 +122,6 @@ continue_handle:
 	val = dw_pcie_readl_dbi(pci, PCIE_MSI_INTR0_STATUS);
 	if(val)
 		goto continue_handle;
-
-	return ret;
 }
 #endif
 
